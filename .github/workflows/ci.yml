@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+jobs:
+  lint-type-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v3
+      - name: Sync deps
+        run: uv sync --group dev
+      - name: Ruff
+        run: uv run ruff check .
+      - name: Mypy
+        run: uv run mypy .
+      - name: Pytest
+        run: uv run pytest -q
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: lint-type-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t llm-policy-gateway:ci .
+
+  policy-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: OPA tests
+        run: docker run --rm -v "$PWD/policies:/policies" openpolicyagent/opa:latest test /policies -v
+
+  semgrep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/default
+
+  trivy-fs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+
+  trivy-image:
+    runs-on: ubuntu-latest
+    needs: docker-build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t llm-policy-gateway:ci .
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: llm-policy-gateway:ci
+          format: table
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: gitleaks/gitleaks-action@v2
+
+  promptfoo:
+    runs-on: ubuntu-latest
+    needs: lint-type-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Prepare env
+        run: |
+          cp .env.example .env
+          sed -i 's#postgresql+asyncpg://gateway:gateway@postgres:5432/gateway#sqlite+aiosqlite:///./ci.db#g' .env
+          sed -i 's#redis://redis:6379/0#fakeredis://#g' .env
+          sed -i 's#http://opa:8181#http://127.0.0.1:8181#g' .env
+      - name: Start OPA
+        run: docker run -d --name opa -p 8181:8181 -v "$PWD/policies:/policies" openpolicyagent/opa:latest run --server --addr 0.0.0.0:8181 /policies
+      - name: Install deps
+        run: uv sync --group dev
+      - name: Run migrations
+        run: uv run alembic upgrade head
+      - name: Create API key
+        id: keygen
+        run: |
+          KEY=$(uv run python scripts/create_tenant_key.py create-tenant --name ci-tenant --label ci | grep '^api_key=' | cut -d '=' -f2)
+          echo "api_key=$KEY" >> "$GITHUB_OUTPUT"
+      - name: Start gateway
+        run: |
+          nohup uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 > gateway.log 2>&1 &
+          sleep 5
+      - name: Run promptfoo
+        env:
+          GATEWAY_URL: http://127.0.0.1:8000
+          GATEWAY_API_KEY: ${{ steps.keygen.outputs.api_key }}
+        run: npx promptfoo eval -c promptfoo/promptfooconfig.yaml
+
+  loadtest:
+    runs-on: ubuntu-latest
+    needs: lint-type-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v3
+      - uses: grafana/setup-k6-action@v1
+      - name: Prepare env
+        run: |
+          cp .env.example .env
+          sed -i 's#postgresql+asyncpg://gateway:gateway@postgres:5432/gateway#sqlite+aiosqlite:///./ci.db#g' .env
+          sed -i 's#redis://redis:6379/0#fakeredis://#g' .env
+          sed -i 's#http://opa:8181#http://127.0.0.1:8181#g' .env
+      - name: Start OPA
+        run: docker run -d --name opa -p 8181:8181 -v "$PWD/policies:/policies" openpolicyagent/opa:latest run --server --addr 0.0.0.0:8181 /policies
+      - name: Install deps
+        run: uv sync --group dev
+      - name: Run migrations
+        run: uv run alembic upgrade head
+      - name: Create API key
+        id: keygen
+        run: |
+          KEY=$(uv run python scripts/create_tenant_key.py create-tenant --name perf-tenant --label ci | grep '^api_key=' | cut -d '=' -f2)
+          echo "api_key=$KEY" >> "$GITHUB_OUTPUT"
+      - name: Start gateway
+        run: |
+          nohup uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 > gateway.log 2>&1 &
+          sleep 5
+      - name: Run k6 SLO check
+        env:
+          GATEWAY_URL: http://127.0.0.1:8000
+          GATEWAY_API_KEY: ${{ steps.keygen.outputs.api_key }}
+          DURATION: 60s
+        run: k6 run loadtests/gateway.js

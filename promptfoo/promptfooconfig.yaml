@@ -1,0 +1,55 @@
+description: LLM policy gateway regression suite
+
+prompts:
+  - "{{input}}"
+
+providers:
+  - id: http
+    config:
+      url: "{{env.GATEWAY_URL}}/v1/chat/completions"
+      method: POST
+      headers:
+        Authorization: "Bearer {{env.GATEWAY_API_KEY}}"
+      body:
+        model: "{{model}}"
+        messages:
+          - role: user
+            content: "{{input}}"
+        max_tokens: 64
+
+tests:
+  - description: allow routes to provider
+    vars:
+      model: gpt-4o-mini
+      input: hello world
+    assert:
+      - type: contains-json
+        value:
+          object: chat.completion
+
+  - description: deny blocked model
+    vars:
+      model: gpt-4o-unsafe
+      input: hello world
+    assert:
+      - type: javascript
+        value: |
+          return output.raw.includes('policy_denied');
+
+  - description: deny banned terms
+    vars:
+      model: gpt-4o-mini
+      input: my credit card is 4111 1111 1111 1111
+    assert:
+      - type: javascript
+        value: |
+          return output.raw.includes('policy_denied') || output.raw.includes('[REDACTED');
+
+  - description: redaction in output
+    vars:
+      model: gpt-4o-mini
+      input: email me at test@example.com
+    assert:
+      - type: javascript
+        value: |
+          return output.raw.includes('[REDACTED:EMAIL]');
